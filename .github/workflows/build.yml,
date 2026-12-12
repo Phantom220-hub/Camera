@@ -1,0 +1,257 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "QuickCam"
+          include ":app"
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins { id "com.android.application" version "8.5.2" }
+          android {
+              namespace "com.nyxvault.quickcam"
+              compileSdk 34
+              defaultConfig { applicationId "com.nyxvault.quickcam"; minSdk 29; targetSdk 34; versionCode 1; versionName "1.0" }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <application android:label="QuickCam" android:icon="@android:drawable/ic_menu_camera">
+              <activity android:name=".MainActivity" android:exported="true" android:excludeFromRecents="true"
+                  android:theme="@android:style/Theme.Translucent.NoTitleBar">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".RecordService" android:exported="false" android:foregroundServiceType="camera|microphone"/>
+            </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/nyxvault/quickcam
+          cat > app/src/main/java/com/nyxvault/quickcam/MainActivity.java <<'EOF'
+          package com.nyxvault.quickcam;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  setShowWhenLocked(true);
+                  setTurnScreenOn(true);
+                  if (allowed()) toggle();
+                  else requestPermissions(new String[]{Manifest.permission.CAMERA,
+                          Manifest.permission.RECORD_AUDIO, "android.permission.POST_NOTIFICATIONS"}, 1);
+              }
+
+              private boolean allowed() {
+                  return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                      && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+                  Toast.makeText(this, allowed() ? "Готово. Открой ещё раз для записи"
+                          : "Нужны камера и микрофон", Toast.LENGTH_LONG).show();
+                  finish();
+              }
+
+              private void toggle() {
+                  Intent i = new Intent(this, RecordService.class);
+                  if (RecordService.running) {
+                      startService(i.setAction(RecordService.STOP));
+                      finish();
+                  } else {
+                      startForegroundService(i);
+                      new Handler(Looper.getMainLooper()).postDelayed(this::finish, 1000);
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/nyxvault/quickcam/RecordService.java <<'EOF'
+          package com.nyxvault.quickcam;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ServiceInfo;
+          import android.hardware.camera2.*;
+          import android.media.MediaRecorder;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.view.Surface;
+          import android.widget.Toast;
+          import java.util.Collections;
+
+          public class RecordService extends Service {
+              static final String STOP = "stop";
+              static volatile boolean running = false;
+
+              private CameraDevice camera;
+              private MediaRecorder recorder;
+              private ParcelFileDescriptor file;
+              private Uri uri;
+              private PowerManager.WakeLock lock;
+              private boolean recording = false;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public int onStartCommand(Intent i, int flags, int id) {
+                  if (i == null || STOP.equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
+                  if (running) return START_NOT_STICKY;
+                  running = true;
+                  try {
+                      showNotification();
+                      lock = getSystemService(PowerManager.class)
+                              .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "quickcam:rec");
+                      lock.acquire(2 * 60 * 60 * 1000L);
+                      prepare();
+                      openCamera();
+                  } catch (Exception e) { fail(e.toString()); }
+                  return START_NOT_STICKY;
+              }
+
+              private void showNotification() {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("rec", "Запись", NotificationManager.IMPORTANCE_LOW));
+                  PendingIntent stop = PendingIntent.getService(this, 0,
+                          new Intent(this, RecordService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
+                  Notification n = new Notification.Builder(this, "rec")
+                          .setSmallIcon(android.R.drawable.presence_video_online)
+                          .setContentTitle("Идёт запись видео")
+                          .setContentText("Нажми, чтобы остановить")
+                          .setContentIntent(stop)
+                          .setOngoing(true)
+                          .build();
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                          | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+              }
+
+              private void prepare() throws Exception {
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.Video.Media.DISPLAY_NAME, "QuickCam_" + System.currentTimeMillis() + ".mp4");
+                  v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                  v.put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/QuickCam");
+                  v.put(MediaStore.Video.Media.IS_PENDING, 1);
+                  uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
+                  file = getContentResolver().openFileDescriptor(uri, "rw");
+
+                  recorder = new MediaRecorder();
+                  recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER);
+                  recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+                  recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                  recorder.setOutputFile(file.getFileDescriptor());
+                  recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+                  recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+                  recorder.setVideoSize(1920, 1080);
+                  recorder.setVideoFrameRate(30);
+                  recorder.setVideoEncodingBitRate(12000000);
+                  recorder.setAudioSamplingRate(44100);
+                  recorder.setAudioEncodingBitRate(128000);
+                  recorder.setOrientationHint(90);
+                  recorder.prepare();
+              }
+
+              private void openCamera() throws Exception {
+                  CameraManager cm = getSystemService(CameraManager.class);
+                  String back = cm.getCameraIdList()[0];
+                  for (String id : cm.getCameraIdList()) {
+                      Integer f = cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING);
+                      if (f != null && f == CameraCharacteristics.LENS_FACING_BACK) { back = id; break; }
+                  }
+                  cm.openCamera(back, new CameraDevice.StateCallback() {
+                      @Override public void onOpened(CameraDevice c) { camera = c; startRecording(); }
+                      @Override public void onDisconnected(CameraDevice c) { c.close(); stopSelf(); }
+                      @Override public void onError(CameraDevice c, int err) { c.close(); fail("камера " + err); }
+                  }, handler);
+              }
+
+              private void startRecording() {
+                  try {
+                      Surface s = recorder.getSurface();
+                      CaptureRequest.Builder req = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+                      req.addTarget(s);
+                      req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+                      camera.createCaptureSession(Collections.singletonList(s), new CameraCaptureSession.StateCallback() {
+                          @Override public void onConfigured(CameraCaptureSession session) {
+                              try {
+                                  session.setRepeatingRequest(req.build(), null, handler);
+                                  recorder.start();
+                                  recording = true;
+                                  buzz(150);
+                              } catch (Exception e) { fail(e.toString()); }
+                          }
+                          @Override public void onConfigureFailed(CameraCaptureSession session) { fail("сессия камеры"); }
+                      }, handler);
+                  } catch (Exception e) { fail(e.toString()); }
+              }
+
+              private void buzz(long ms) {
+                  getSystemService(Vibrator.class).vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+              }
+
+              private void fail(String why) {
+                  Toast.makeText(this, "Ошибка записи: " + why, Toast.LENGTH_LONG).show();
+                  stopSelf();
+              }
+
+              @Override public void onDestroy() {
+                  boolean saved = false;
+                  if (recording) {
+                      try { recorder.stop(); saved = true; } catch (RuntimeException ignored) { }
+                  }
+                  if (camera != null) camera.close();
+                  if (recorder != null) recorder.release();
+                  try { if (file != null) file.close(); } catch (Exception ignored) { }
+                  if (uri != null) {
+                      if (saved) {
+                          ContentValues v = new ContentValues();
+                          v.put(MediaStore.Video.Media.IS_PENDING, 0);
+                          getContentResolver().update(uri, v, null, null);
+                          buzz(500);
+                          Toast.makeText(this, "Видео сохранено", Toast.LENGTH_SHORT).show();
+                      } else getContentResolver().delete(uri, null, null);
+                  }
+                  if (lock != null && lock.isHeld()) lock.release();
+                  running = false;
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuickCam-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
