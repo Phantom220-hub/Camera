@@ -27,7 +27,7 @@ jobs:
           android {
               namespace "com.nyxvault.quickcam"
               compileSdk 34
-              defaultConfig { applicationId "com.nyxvault.quickcam"; minSdk 29; targetSdk 34; versionCode 1; versionName "1.0" }
+              defaultConfig { applicationId "com.nyxvault.quickcam"; minSdk 29; targetSdk 34; versionCode 2; versionName "2.0" }
           }
           EOF
           mkdir -p app/src/main
@@ -70,7 +70,6 @@ jobs:
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   setShowWhenLocked(true);
-                  setTurnScreenOn(true);
                   if (allowed()) toggle();
                   else requestPermissions(new String[]{Manifest.permission.CAMERA,
                           Manifest.permission.RECORD_AUDIO, "android.permission.POST_NOTIFICATIONS"}, 1);
@@ -82,18 +81,21 @@ jobs:
               }
 
               @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) {
-                  Toast.makeText(this, allowed() ? "Готово. Открой ещё раз для записи"
-                          : "Нужны камера и микрофон", Toast.LENGTH_LONG).show();
-                  finish();
+                  if (allowed()) toggle();
+                  else {
+                      Toast.makeText(this, "Нужны камера и микрофон", Toast.LENGTH_LONG).show();
+                      finish();
+                  }
               }
 
               private void toggle() {
                   Intent i = new Intent(this, RecordService.class);
-                  if (RecordService.running) {
-                      startService(i.setAction(RecordService.STOP));
+                  if (RecordService.armed) {
+                      startService(i.setAction(RecordService.TOGGLE));
                       finish();
                   } else {
                       startForegroundService(i);
+                      Toast.makeText(this, "Режим ожидания включён", Toast.LENGTH_LONG).show();
                       new Handler(Looper.getMainLooper()).postDelayed(this::finish, 1000);
                   }
               }
@@ -115,8 +117,11 @@ jobs:
           import java.util.Collections;
 
           public class RecordService extends Service {
-              static final String STOP = "stop";
-              static volatile boolean running = false;
+              static final String TOGGLE = "toggle";
+              static final String OFF = "off";
+              static volatile boolean armed = false;
+              private boolean busy = false;
+              private long lastPress = 0;
 
               private CameraDevice camera;
               private MediaRecorder recorder;
@@ -128,34 +133,67 @@ jobs:
 
               @Override public IBinder onBind(Intent i) { return null; }
 
+              @Override public void onCreate() {
+                  super.onCreate();
+                  IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_ON);
+                  f.addAction(Intent.ACTION_SCREEN_OFF);
+                  registerReceiver(screen, f);
+              }
+
+              private final BroadcastReceiver screen = new BroadcastReceiver() {
+                  @Override public void onReceive(Context c, Intent i) {
+                      int mode = getSystemService(android.media.AudioManager.class).getMode();
+                      if (mode != android.media.AudioManager.MODE_NORMAL) return;
+                      long now = SystemClock.elapsedRealtime();
+                      if (now - lastPress < 900) {
+                          lastPress = 0;
+                          toggle();
+                      } else lastPress = now;
+                  }
+              };
+
               @Override public int onStartCommand(Intent i, int flags, int id) {
-                  if (i == null || STOP.equals(i.getAction())) { stopSelf(); return START_NOT_STICKY; }
-                  if (running) return START_NOT_STICKY;
-                  running = true;
+                  String a = i == null ? null : i.getAction();
+                  if (OFF.equals(a)) { stopSelf(); return START_NOT_STICKY; }
+                  if (!armed) {
+                      try {
+                          showNotification();
+                          armed = true;
+                      } catch (Exception e) { fail(e.toString()); stopSelf(); }
+                  } else if (TOGGLE.equals(a)) toggle();
+                  return START_NOT_STICKY;
+              }
+
+              private void toggle() {
+                  if (busy) { finishRecording(); return; }
+                  busy = true;
                   try {
-                      showNotification();
                       lock = getSystemService(PowerManager.class)
                               .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "quickcam:rec");
                       lock.acquire(2 * 60 * 60 * 1000L);
+                      showNotification();
                       prepare();
                       openCamera();
                   } catch (Exception e) { fail(e.toString()); }
-                  return START_NOT_STICKY;
+              }
+
+              private PendingIntent action(String name, int code) {
+                  return PendingIntent.getService(this, code,
+                          new Intent(this, RecordService.class).setAction(name), PendingIntent.FLAG_IMMUTABLE);
               }
 
               private void showNotification() {
                   NotificationManager nm = getSystemService(NotificationManager.class);
                   nm.createNotificationChannel(new NotificationChannel("rec", "Запись", NotificationManager.IMPORTANCE_LOW));
-                  PendingIntent stop = PendingIntent.getService(this, 0,
-                          new Intent(this, RecordService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
-                  Notification n = new Notification.Builder(this, "rec")
+                  Notification.Builder n = new Notification.Builder(this, "rec")
                           .setSmallIcon(android.R.drawable.presence_video_online)
-                          .setContentTitle("Идёт запись видео")
-                          .setContentText("Нажми, чтобы остановить")
-                          .setContentIntent(stop)
+                          .setContentTitle(busy ? "Идёт запись видео" : "QuickCam ждёт")
+                          .setContentText(busy ? "Нажми, чтобы остановить" : "Два раза нажми боковую кнопку")
+                          .setVisibility(Notification.VISIBILITY_PUBLIC)
                           .setOngoing(true)
-                          .build();
-                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                          .addAction(new Notification.Action.Builder(null, "Выключить", action(OFF, 1)).build());
+                  if (busy) n.setContentIntent(action(TOGGLE, 0));
+                  startForeground(1, n.build(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
                           | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
               }
 
@@ -193,12 +231,13 @@ jobs:
                   }
                   cm.openCamera(back, new CameraDevice.StateCallback() {
                       @Override public void onOpened(CameraDevice c) { camera = c; startRecording(); }
-                      @Override public void onDisconnected(CameraDevice c) { c.close(); stopSelf(); }
+                      @Override public void onDisconnected(CameraDevice c) { c.close(); finishRecording(); }
                       @Override public void onError(CameraDevice c, int err) { c.close(); fail("камера " + err); }
                   }, handler);
               }
 
               private void startRecording() {
+                  if (!busy) { camera.close(); return; }
                   try {
                       Surface s = recorder.getSurface();
                       CaptureRequest.Builder req = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
@@ -224,12 +263,22 @@ jobs:
 
               private void fail(String why) {
                   Toast.makeText(this, "Ошибка записи: " + why, Toast.LENGTH_LONG).show();
-                  stopSelf();
+                  finishRecording();
               }
 
               @Override public void onDestroy() {
+                  armed = false;
+                  unregisterReceiver(screen);
+                  finishRecording();
+                  super.onDestroy();
+              }
+
+              private void finishRecording() {
+                  if (!busy) return;
+                  busy = false;
                   boolean saved = false;
                   if (recording) {
+                      recording = false;
                       try { recorder.stop(); saved = true; } catch (RuntimeException ignored) { }
                   }
                   if (camera != null) camera.close();
@@ -245,8 +294,12 @@ jobs:
                       } else getContentResolver().delete(uri, null, null);
                   }
                   if (lock != null && lock.isHeld()) lock.release();
-                  running = false;
-                  super.onDestroy();
+                  camera = null;
+                  recorder = null;
+                  file = null;
+                  uri = null;
+                  lock = null;
+                  if (armed) showNotification();
               }
           }
           EOF
